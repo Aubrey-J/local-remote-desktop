@@ -6,12 +6,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, SystemTime},
 };
 
+use crate::hw_encoder::{self, EncodedChunk, EncoderFactory, HardwarePipeline};
+use crate::identity;
 use arboard::Clipboard;
 use axum::{
     Router,
@@ -26,10 +28,11 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use if_addrs::{IfAddr, get_if_addrs};
 use image::imageops::FilterType;
 use reactor_webrtc::{
-    AudioFrame, AudioTrack, AudioTrackOptions, AudioTrackSource, IceCandidate, MediaKind,
-    PeerConnection, PeerConnectionFactory, PeerConnectionObserver, PeerConnectionState,
-    RtcConfiguration, SdpType, SessionDescription, StreamKind, TransceiverDirection, VideoCodec,
-    VideoFrame,
+    AudioFrame, AudioTrack, AudioTrackOptions, AudioTrackSource, EncodedVideoFrame,
+    EncodedVideoTrack, EncoderFeedback, IceCandidate, LocalVideoTrack, MediaKind, PeerConnection,
+    PeerConnectionFactory, PeerConnectionObserver, PeerConnectionState, PreEncodedOptions,
+    RtcConfiguration, SdpType, SessionDescription, StreamKind, Track, TrackVideoEncoder,
+    TransceiverDirection, VideoCodec, VideoFrame, VideoTrackOptions,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,7 +50,10 @@ use uuid::Uuid;
 const DEFAULT_PORT: u16 = 4200;
 const DISCOVERY_PORT: u16 = 42011;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+// 连接意外中断后，控制端可凭一次性凭证免批准重连的时间窗口。
+const RESUME_GRANT_WINDOW: Duration = Duration::from_secs(120);
 const SIGNALING_TIMEOUT: Duration = Duration::from_secs(20);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FILE_TRANSFER_SIZE: u64 = 100 * 1024 * 1024 * 1024;
 const MAX_CLIPBOARD_TEXT_SIZE: usize = 48 * 1024;
 const MAX_FILE_CHUNK_SIZE: usize = 1024 * 1024;
@@ -86,6 +92,9 @@ pub enum DiagnosticEvent {
     ConnectionEstablished,
     ConnectionFailed,
     ConnectionInterrupted,
+    ConnectionReconnectScheduled,
+    ConnectionReconnected,
+    ConnectionReconnectFailed,
     ConnectionClosed,
     SignalingOfferReceived,
     WebRtcAnswerCreated,
@@ -153,6 +162,22 @@ fn system_audio_to_pcm(samples: &[f32]) -> Vec<i16> {
         .collect()
 }
 
+const SYSTEM_AUDIO_SAMPLE_RATE: u32 = 48_000;
+const SYSTEM_AUDIO_CHANNELS: u32 = 2;
+/// WebRTC 音频管线按 10 ms 取数据。采集库给出的是 20 ms 块，整块推送时
+/// 本地推送轨道不会产生任何 RTP 包（实测接收端 0 帧），所以按 10 ms 拆开推送。
+const WEBRTC_AUDIO_BLOCK_SAMPLES: usize =
+    (SYSTEM_AUDIO_SAMPLE_RATE as usize / 100) * SYSTEM_AUDIO_CHANNELS as usize;
+fn push_pcm_in_webrtc_blocks(track: &AudioTrack, pcm: &[i16]) -> Result<(), reactor_webrtc::Error> {
+    for block in pcm.chunks(WEBRTC_AUDIO_BLOCK_SAMPLES) {
+        track.push_frame(AudioFrame::new(
+            block,
+            SYSTEM_AUDIO_SAMPLE_RATE,
+            SYSTEM_AUDIO_CHANNELS,
+        ))?;
+    }
+    Ok(())
+}
 impl DiagnosticEvent {
     fn as_str(self) -> &'static str {
         match self {
@@ -167,6 +192,9 @@ impl DiagnosticEvent {
             Self::ConnectionEstablished => "connection_established",
             Self::ConnectionFailed => "connection_failed",
             Self::ConnectionInterrupted => "connection_interrupted",
+            Self::ConnectionReconnectScheduled => "connection_reconnect_scheduled",
+            Self::ConnectionReconnected => "connection_reconnected",
+            Self::ConnectionReconnectFailed => "connection_reconnect_failed",
             Self::ConnectionClosed => "connection_closed",
             Self::SignalingOfferReceived => "signaling_offer_received",
             Self::WebRtcAnswerCreated => "webrtc_answer_created",
@@ -401,6 +429,13 @@ pub fn set_clipboard_sync_enabled(remote: tauri::State<'_, Arc<RemoteState>>, en
 }
 
 #[tauri::command]
+pub fn set_hardware_encoding_enabled(remote: tauri::State<'_, Arc<RemoteState>>, enabled: bool) {
+    remote
+        .hardware_encoding_disabled
+        .store(!enabled, Ordering::Release);
+}
+
+#[tauri::command]
 pub fn set_system_audio_sync_enabled(remote: tauri::State<'_, Arc<RemoteState>>, enabled: bool) {
     remote
         .system_audio_sync_enabled
@@ -571,6 +606,9 @@ pub struct AvailableDisplay {
 
 #[tauri::command]
 pub fn get_available_displays() -> Result<Vec<AvailableDisplay>, String> {
+    available_displays()
+}
+fn available_displays() -> Result<Vec<AvailableDisplay>, String> {
     let monitors = capture_monitors().map_err(|error| format!("无法读取显示器列表：{error}"))?;
     Ok(monitors
         .iter()
@@ -956,6 +994,57 @@ pub struct RemoteState {
     webrtc_factory: Mutex<Option<Arc<PeerConnectionFactory>>>,
     active_connection: AtomicBool,
     stopping: AtomicBool,
+    resume_grant: Mutex<Option<ResumeGrant>>,
+    /// 用户在设置里关闭硬件视频编码，或上一次硬件编码在运行中失败后自动置位。
+    hardware_encoding_disabled: AtomicBool,
+}
+
+/// 被控端批准一次连接后签发的一次性重连凭证。只保存在内存里，绑定控制端设备身份，
+/// 会话结束后限时有效，使用一次即作废；停止被控服务时清除。
+struct ResumeGrant {
+    token: String,
+    /// 控制端设备公钥指纹。
+    identity: String,
+    /// 会话仍在进行时为 None；会话结束时设为到期时间。
+    expires: Option<std::time::Instant>,
+}
+
+fn issue_resume_grant(remote: &RemoteState, identity: &str) -> Option<String> {
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let mut grant = remote.resume_grant.lock().ok()?;
+    *grant = Some(ResumeGrant {
+        token: token.clone(),
+        identity: identity.to_string(),
+        expires: None,
+    });
+    Some(token)
+}
+
+fn expire_resume_grant_later(remote: &RemoteState, token: &str) {
+    if let Ok(mut grant) = remote.resume_grant.lock() {
+        if let Some(grant) = grant.as_mut().filter(|grant| grant.token == token) {
+            grant.expires = Some(std::time::Instant::now() + RESUME_GRANT_WINDOW);
+        }
+    }
+}
+
+/// 校验并消耗重连凭证：令牌、设备身份都必须匹配，且尚在有效期内。
+fn consume_resume_grant(remote: &RemoteState, token: Option<&str>, identity: &str) -> bool {
+    let Some(token) = token else { return false };
+    let Ok(mut grant) = remote.resume_grant.lock() else {
+        return false;
+    };
+    let valid = grant.as_ref().is_some_and(|grant| {
+        grant.token == token
+            && grant.identity == identity
+            && grant
+                .expires
+                .is_some_and(|expires| std::time::Instant::now() < expires)
+    });
+    if valid {
+        *grant = None;
+    }
+    valid
 }
 
 enum AgentFileCommand {
@@ -1164,6 +1253,11 @@ pub struct ConnectionRequest {
     request_id: String,
     peer_address: String,
     controller_name: String,
+    /// 控制端设备公钥指纹，批准时与对方屏幕上显示的指纹核对。
+    fingerprint: String,
+    /// 控制端公钥（十六进制），只在本机使用，不发给前端。
+    #[serde(skip)]
+    public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -1177,7 +1271,22 @@ enum ClientMessage {
         clipboard_enabled: bool,
         #[serde(default)]
         system_audio_enabled: bool,
+        #[serde(default)]
+        resume_token: Option<String>,
+        #[serde(default)]
+        public_key: Option<String>,
+        #[serde(default)]
+        nonce: Option<String>,
     },
+    Auth {
+        signature: String,
+    },
+    /// 控制端请求切换到被控端的另一块显示器。
+    SelectDisplay {
+        display_id: u32,
+    },
+    /// 控制端请求重新获取被控端显示器列表（例如插拔显示器之后）。
+    ListDisplays,
     Offer {
         sdp: String,
     },
@@ -1460,78 +1569,6 @@ impl Drop for ClipboardSenderGuard {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrustedDevice {
-    ip_address: String,
-}
-
-fn trusted_devices_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let mut path = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| format!("无法定位信任设备存储目录：{error}"))?;
-    path.push("trusted-devices.json");
-    Ok(path)
-}
-
-fn read_trusted_ips(app: &AppHandle) -> Result<HashSet<IpAddr>, String> {
-    let path = trusted_devices_path(app)?;
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(error) => return Err(format!("无法读取信任设备列表：{error}")),
-    };
-    let values: Vec<String> = serde_json::from_str(&contents)
-        .map_err(|error| format!("信任设备列表格式无效：{error}"))?;
-    Ok(values
-        .into_iter()
-        .filter_map(|value| value.parse::<IpAddr>().ok())
-        .collect())
-}
-
-fn write_trusted_ips(app: &AppHandle, ips: &HashSet<IpAddr>) -> Result<(), String> {
-    let path = trusted_devices_path(app)?;
-    let directory = path
-        .parent()
-        .ok_or_else(|| "信任设备存储路径无效".to_string())?;
-    fs::create_dir_all(directory).map_err(|error| format!("无法创建信任设备存储目录：{error}"))?;
-    let mut values: Vec<String> = ips.iter().map(ToString::to_string).collect();
-    values.sort();
-    let contents = serde_json::to_vec_pretty(&values)
-        .map_err(|error| format!("无法序列化信任设备列表：{error}"))?;
-    let temporary_path = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-    fs::write(&temporary_path, contents)
-        .map_err(|error| format!("无法保存信任设备列表：{error}"))?;
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(&path).map_err(|error| format!("无法更新信任设备列表：{error}"))?;
-    }
-    fs::rename(&temporary_path, &path).map_err(|error| format!("无法应用信任设备列表：{error}"))
-}
-
-#[tauri::command]
-pub fn get_trusted_devices(app: AppHandle) -> Result<Vec<TrustedDevice>, String> {
-    let mut ips: Vec<String> = read_trusted_ips(&app)?
-        .into_iter()
-        .map(|ip| ip.to_string())
-        .collect();
-    ips.sort();
-    Ok(ips
-        .into_iter()
-        .map(|ip_address| TrustedDevice { ip_address })
-        .collect())
-}
-
-#[tauri::command]
-pub fn remove_trusted_device(app: AppHandle, ip_address: String) -> Result<(), String> {
-    let ip = ip_address
-        .parse::<IpAddr>()
-        .map_err(|_| "信任设备 IP 地址格式无效".to_string())?;
-    let mut ips = read_trusted_ips(&app)?;
-    ips.remove(&ip);
-    write_trusted_ips(&app, &ips)
-}
 
 #[tauri::command]
 pub fn answer_file_transfer(
@@ -1682,6 +1719,9 @@ pub fn stop_agent(remote: tauri::State<'_, Arc<RemoteState>>) -> Result<(), Stri
         remote.stopping.store(true, Ordering::Release);
         server.abort();
     }
+    if let Ok(mut grant) = remote.resume_grant.lock() {
+        *grant = None;
+    }
     if let Some(discovery) = remote
         .discovery
         .lock()
@@ -1749,11 +1789,9 @@ pub fn answer_connection_request(
                 let ip = request
                     .peer_address
                     .parse::<SocketAddr>()
-                    .map_err(|_| "控制端地址格式无效，无法加入信任列表".to_string())?
-                    .ip();
-                let mut ips = read_trusted_ips(&app)?;
-                ips.insert(ip);
-                write_trusted_ips(&app, &ips)?;
+                    .ok()
+                    .map(|address| address.ip().to_string());
+                identity::add_trusted(&app, &request.public_key, &request.controller_name, ip)?;
             }
             let _ = sender.send(approved);
             Ok(())
@@ -1780,6 +1818,50 @@ async fn websocket_upgrade(
         .into_response()
 }
 
+/// 向控制端发出挑战并校验其签名，确认对方持有所声明的设备私钥。
+/// 返回（控制端公钥十六进制，指纹）。
+async fn authenticate_controller(
+    socket: &mut WebSocket,
+    app: &AppHandle,
+    public_key: Option<String>,
+    nonce: Option<String>,
+) -> Result<(String, String), String> {
+    let (Some(public_key), Some(nonce)) = (public_key, nonce) else {
+        return Err("控制端版本过旧，请将两端升级到同一版本后重试".to_string());
+    };
+    let public_key = public_key.to_ascii_lowercase();
+    let challenge = identity::agent_challenge(app, &public_key, &nonce)?;
+    send_signal(
+        socket,
+        serde_json::json!({
+            "type": "challenge",
+            "agent_public_key": challenge.agent_public_key,
+            "agent_nonce": challenge.agent_nonce,
+            "agent_signature": challenge.agent_signature,
+        }),
+    )
+    .await
+    .map_err(|error| format!("发送身份挑战失败：{error}"))?;
+    let signature = match timeout(AUTH_TIMEOUT, socket.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) => {
+            match serde_json::from_str::<ClientMessage>(&text) {
+                Ok(ClientMessage::Auth { signature }) => signature,
+                _ => return Err("无效的身份验证响应".to_string()),
+            }
+        }
+        _ => return Err("设备身份验证超时或连接已关闭".to_string()),
+    };
+    identity::verify_controller_auth(
+        &public_key,
+        &nonce,
+        &challenge.agent_public_key,
+        &challenge.agent_nonce,
+        &signature,
+    )?;
+    let fingerprint = identity::fingerprint_of_hex(&public_key)?;
+    Ok((public_key, fingerprint))
+}
+
 async fn handle_connection(mut socket: WebSocket, peer: SocketAddr, state: ServerState) {
     if state
         .remote
@@ -1797,8 +1879,15 @@ async fn handle_connection(mut socket: WebSocket, peer: SocketAddr, state: Serve
         return;
     }
 
-    let (controller_name, video_quality, clipboard_enabled, system_audio_requested) =
-        match timeout(Duration::from_secs(5), socket.recv()).await {
+    let (
+        controller_name,
+        video_quality,
+        clipboard_enabled,
+        system_audio_requested,
+        resume_token,
+        hello_public_key,
+        hello_nonce,
+    ) = match timeout(Duration::from_secs(5), socket.recv()).await {
             Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<ClientMessage>(&text)
             {
                 Ok(ClientMessage::Hello {
@@ -1806,6 +1895,9 @@ async fn handle_connection(mut socket: WebSocket, peer: SocketAddr, state: Serve
                     quality,
                     clipboard_enabled,
                     system_audio_enabled,
+                    resume_token,
+                    public_key,
+                    nonce,
                 }) => {
                     let name: String = device_name.trim().chars().take(48).collect();
                     let name = if name.is_empty() {
@@ -1813,7 +1905,15 @@ async fn handle_connection(mut socket: WebSocket, peer: SocketAddr, state: Serve
                     } else {
                         name
                     };
-                    (name, quality, clipboard_enabled, system_audio_enabled)
+                    (
+                        name,
+                        quality,
+                        clipboard_enabled,
+                        system_audio_enabled,
+                        resume_token,
+                        public_key,
+                        nonce,
+                    )
                 }
                 _ => {
                     let _ = socket
@@ -1839,21 +1939,51 @@ async fn handle_connection(mut socket: WebSocket, peer: SocketAddr, state: Serve
             }
         };
 
+    let (controller_key, controller_fingerprint) = match authenticate_controller(
+        &mut socket,
+        &state.app,
+        hello_public_key,
+        hello_nonce,
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(error) => {
+            let _ = append_diagnostic_log(&state.app, DiagnosticEvent::ConnectionRequestRejected);
+            let _ = send_signal(
+                &mut socket,
+                serde_json::json!({"type": "error", "message": error}),
+            )
+            .await;
+            state
+                .remote
+                .active_connection
+                .store(false, Ordering::Release);
+            return;
+        }
+    };
     let request_id = Uuid::new_v4().to_string();
     let request = ConnectionRequest {
         request_id: request_id.clone(),
         peer_address: peer.to_string(),
         controller_name: controller_name.clone(),
+        fingerprint: controller_fingerprint.clone(),
+        public_key: controller_key.clone(),
     };
     let _ = append_diagnostic_log(&state.app, DiagnosticEvent::ConnectionRequestReceived);
-    let trusted = match read_trusted_ips(&state.app) {
-        Ok(ips) => ips.contains(&peer.ip()),
+    let trusted = match identity::is_trusted(&state.app, &controller_key) {
+        Ok(trusted) => trusted,
         Err(error) => {
             let _ = state.app.emit("agent-status", error);
             false
         }
     };
-    let approved = if trusted {
+    let resumed = consume_resume_grant(
+        &state.remote,
+        resume_token.as_deref(),
+        &controller_fingerprint,
+    );
+    let approved = if trusted || resumed {
         true
     } else {
         let (approval_sender, mut approval_receiver) = oneshot::channel();
@@ -1936,11 +2066,25 @@ async fn handle_connection(mut socket: WebSocket, peer: SocketAddr, state: Serve
     }
 
     let _ = append_diagnostic_log(&state.app, DiagnosticEvent::ConnectionRequestApproved);
-    let _ = state.app.emit("agent-peer-identity", peer.ip().to_string());
+    if trusted {
+        let _ = identity::touch_trusted(
+            &state.app,
+            &controller_key,
+            &controller_name,
+            &peer.ip().to_string(),
+        );
+    }
+    let _ = state
+        .app
+        .emit("agent-peer-identity", controller_fingerprint.clone());
     let _ = append_diagnostic_log(&state.app, DiagnosticEvent::AgentConnectionApproved);
-    if send_signal(&mut socket, serde_json::json!({"type": "approved"}))
-        .await
-        .is_err()
+    let new_resume_token = issue_resume_grant(&state.remote, &controller_fingerprint);
+    if send_signal(
+        &mut socket,
+        serde_json::json!({"type": "approved", "resume_token": new_resume_token}),
+    )
+    .await
+    .is_err()
     {
         state
             .remote
@@ -1972,6 +2116,9 @@ async fn handle_connection(mut socket: WebSocket, peer: SocketAddr, state: Serve
         }
     };
 
+    if let Some(token) = &new_resume_token {
+        expire_resume_grant_later(&state.remote, token);
+    }
     if session_error.is_none() {
         let _ = append_diagnostic_log(&state.app, DiagnosticEvent::AgentConnectionClosed);
     }
@@ -1990,6 +2137,8 @@ enum WebRtcSignal {
     Candidate(IceCandidate),
     State(PeerConnectionState),
     CaptureError(String),
+    /// 硬件编码在运行中失败；之后的连接改用软件编码。
+    HardwareEncoderFailed(String),
     AudioStatus(String),
     AudioRtpStats {
         packets: u64,
@@ -2095,6 +2244,177 @@ impl Drop for StatsWorker {
     }
 }
 
+/// 屏幕视频轨道：libwebrtc 自带编码的原始帧轨道，或由我们自己用硬件编码、直接推送 H.264 码流的轨道。
+enum ScreenTrack {
+    Raw(Arc<reactor_webrtc::VideoTrack>),
+    Hardware(Arc<EncodedVideoTrack>),
+}
+
+impl ScreenTrack {
+    fn as_track(&self) -> &Track {
+        match self {
+            Self::Raw(track) => {
+                let track: &reactor_webrtc::VideoTrack = track;
+                track
+            }
+            Self::Hardware(track) => {
+                let track: &reactor_webrtc::VideoTrack = track.track();
+                track
+            }
+        }
+    }
+}
+
+fn create_raw_video_track(
+    factory: &PeerConnectionFactory,
+) -> Result<reactor_webrtc::VideoTrack, String> {
+    factory
+        .create_video_track("lantern-screen")
+        .map_err(|error| format!("无法创建屏幕视频轨道：{error}"))
+}
+
+/// 硬件编码方案：探测通过后得到的编码器名称和起始参数。
+#[derive(Clone)]
+struct HardwarePlan {
+    encoder_name: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    min_bitrate: u32,
+    max_bitrate: u32,
+}
+
+/// 编码器反馈：码流请求关键帧、码率分配变化时由 libwebrtc 线程写入，采集线程读取。
+#[derive(Clone)]
+struct HardwareControls {
+    force_key_frame: Arc<AtomicBool>,
+    /// 0 表示没有待应用的新码率。
+    target_bitrate: Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// 控制端的 offer 是否包含 H.264（硬件编码只能产出 H.264）。
+fn offer_supports_h264(sdp: &str) -> bool {
+    let mut in_video = false;
+    sdp.lines().any(|line| {
+        if line.starts_with("m=") {
+            in_video = line.starts_with("m=video ");
+        }
+        in_video && line.starts_with("a=rtpmap:") && line.contains(" H264/90000")
+    })
+}
+
+/// answer 的视频段首选编码是否为 H.264。
+fn answer_selects_h264(sdp: &str) -> bool {
+    let mut in_video = false;
+    let mut first_payload: Option<String> = None;
+    for line in sdp.lines() {
+        if line.starts_with("m=") {
+            in_video = line.starts_with("m=video ");
+            if in_video {
+                first_payload = line.split_whitespace().nth(3).map(str::to_string);
+            }
+        } else if in_video
+            && let Some(payload) = &first_payload
+            && let Some(rest) = line.strip_prefix("a=rtpmap:")
+            && let Some(codec) = rest.strip_prefix(&format!("{payload} "))
+        {
+            return codec.starts_with("H264/");
+        }
+    }
+    false
+}
+
+/// 探测当前机器能否用硬件编码屏幕画面。任何一步不满足都返回 `None`，调用方回退到软件编码。
+async fn plan_hardware_encoding(
+    offer_sdp: &str,
+    capture_width: u32,
+    capture_height: u32,
+    settings: VideoSettings,
+    app: &AppHandle,
+) -> Option<HardwarePlan> {
+    if !offer_supports_h264(offer_sdp) {
+        return None;
+    }
+    let scale = (settings.max_width as f64 / capture_width.max(1) as f64).min(1.0);
+    let width = ((capture_width as f64 * scale).round() as u32).max(2);
+    let height = ((capture_height as f64 * scale).round() as u32).max(2);
+    let fps = (1000 / settings.frame_interval.as_millis().max(1) as u32).clamp(1, 60);
+    let bitrate = ((settings.min_bitrate + settings.max_bitrate) / 2).max(1_000_000) as u32;
+    let probe = tokio::task::spawn_blocking(move || {
+        let factory: EncoderFactory = Box::new(hw_encoder::create_hardware_encoder);
+        hw_encoder::probe_hardware_encoder(&factory, width, height, fps, bitrate)
+    })
+    .await;
+    match probe {
+        Ok(Ok(encoder_name)) => Some(HardwarePlan {
+            encoder_name,
+            width,
+            height,
+            fps,
+            bitrate,
+            min_bitrate: settings.min_bitrate.max(500_000) as u32,
+            max_bitrate: settings.max_bitrate.max(1_000_000) as u32,
+        }),
+        Ok(Err(error)) => {
+            let _ = app.emit("agent-status", format!("未使用硬件视频编码：{error}"));
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+fn create_hardware_video_track(
+    factory: &PeerConnectionFactory,
+    plan: &HardwarePlan,
+) -> Result<(Arc<EncodedVideoTrack>, HardwareControls), String> {
+    let mut options = VideoTrackOptions::default();
+    options.encoder = Some(TrackVideoEncoder::PreEncoded(PreEncodedOptions::new(
+        plan.width,
+        plan.height,
+    )));
+    let track = match factory
+        .create_video_track_with_options("lantern-screen", options)
+        .map_err(|error| format!("无法创建硬件编码视频轨道：{error}"))?
+    {
+        LocalVideoTrack::Encoded(track) => track,
+        LocalVideoTrack::Raw(_) => return Err("库没有返回预编码轨道".to_string()),
+    };
+    let controls = HardwareControls {
+        force_key_frame: Arc::new(AtomicBool::new(true)),
+        target_bitrate: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+    };
+    let feedback = controls.clone();
+    let (min_bitrate, max_bitrate) = (plan.min_bitrate, plan.max_bitrate);
+    track.on_encoder_feedback(move |event| match event {
+        EncoderFeedback::KeyFrameRequest => feedback.force_key_frame.store(true, Ordering::Release),
+        EncoderFeedback::RateUpdate { bitrate_bps, .. } => feedback
+            .target_bitrate
+            .store(bitrate_bps.clamp(min_bitrate, max_bitrate), Ordering::Release),
+        _ => {}
+    });
+    Ok((Arc::new(track), controls))
+}
+
+/// 键鼠坐标映射所用的当前显示器几何信息；控制端切换显示器时更新。
+#[derive(Clone, Copy)]
+struct InputGeometry {
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+}
+/// 采集目标显示器在原子变量里的编码：-1 表示系统默认（主屏幕）。
+fn encode_display_id(display_id: Option<u32>) -> i64 {
+    display_id.map_or(-1, i64::from)
+}
+fn decode_display_id(value: i64) -> Option<u32> {
+    u32::try_from(value).ok()
+}
+/// 当前采集目标显示器的 ID（默认显示器时解析为主屏幕的 ID）。
+fn resolved_display_id(display_id: Option<u32>) -> Option<u32> {
+    selected_monitor(display_id).ok().map(|monitor| monitor.id)
+}
 struct CaptureWorker {
     stopping: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -2113,7 +2433,7 @@ impl CaptureWorker {
         track: Arc<reactor_webrtc::VideoTrack>,
         signals: mpsc::UnboundedSender<WebRtcSignal>,
         settings: VideoSettings,
-        display_id: Option<u32>,
+        display: Arc<AtomicI64>,
     ) {
         if self.thread.is_some() {
             return;
@@ -2123,6 +2443,7 @@ impl CaptureWorker {
             let mut submitted_frames = 0_u64;
             while !stopping.load(Ordering::Acquire) {
                 let started = std::time::Instant::now();
+                let display_id = decode_display_id(display.load(Ordering::Acquire));
                 match capture_bgra(settings.max_width, display_id) {
                     Ok((frame, frame_width, frame_height)) => {
                         if let Err(error) =
@@ -2148,6 +2469,72 @@ impl CaptureWorker {
     }
 }
 
+impl CaptureWorker {
+    /// 硬件编码路径：采集 → BGRA 转 NV12 → 硬件编码 → 直接把 H.264 码流推给 WebRTC。
+    fn start_hardware(
+        &mut self,
+        track: Arc<EncodedVideoTrack>,
+        signals: mpsc::UnboundedSender<WebRtcSignal>,
+        settings: VideoSettings,
+        display: Arc<AtomicI64>,
+        plan: HardwarePlan,
+        controls: HardwareControls,
+    ) {
+        if self.thread.is_some() {
+            return;
+        }
+        let stopping = Arc::clone(&self.stopping);
+        self.thread = Some(thread::spawn(move || {
+            let factory: EncoderFactory = Box::new(hw_encoder::create_hardware_encoder);
+            let mut pipeline = HardwarePipeline::new(factory, plan.fps, plan.bitrate);
+            let mut submitted_frames = 0_u64;
+            while !stopping.load(Ordering::Acquire) {
+                let started = std::time::Instant::now();
+                let display_id = decode_display_id(display.load(Ordering::Acquire));
+                let (frame, frame_width, frame_height) =
+                    match capture_bgra(settings.max_width, display_id) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            let _ = signals.send(WebRtcSignal::CaptureError(error));
+                            break;
+                        }
+                    };
+                let new_bitrate = controls.target_bitrate.swap(0, Ordering::AcqRel);
+                if new_bitrate > 0 {
+                    pipeline.set_bitrate(new_bitrate);
+                }
+                let force_key_frame = controls.force_key_frame.swap(false, Ordering::AcqRel);
+                match pipeline.encode(&frame, frame_width, frame_height, force_key_frame) {
+                    Ok((chunks, encoded_width, encoded_height)) => {
+                        for EncodedChunk { data, key_frame } in chunks {
+                            let pushed = track.push_frame(EncodedVideoFrame {
+                                data,
+                                is_key_frame: key_frame,
+                                width: encoded_width,
+                                height: encoded_height,
+                                rtp_timestamp: 0,
+                            });
+                            if let Err(error) = pushed {
+                                let _ = signals.send(WebRtcSignal::CaptureError(error.to_string()));
+                                return;
+                            }
+                        }
+                        submitted_frames += 1;
+                        if submitted_frames % 300 == 0 {
+                            let _ =
+                                signals.send(WebRtcSignal::VideoFramesSubmitted(submitted_frames));
+                        }
+                    }
+                    Err(error) => {
+                        let _ = signals.send(WebRtcSignal::HardwareEncoderFailed(error));
+                        break;
+                    }
+                }
+                thread::sleep(settings.frame_interval.saturating_sub(started.elapsed()));
+            }
+        }));
+    }
+}
 impl Drop for CaptureWorker {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
@@ -2237,7 +2624,7 @@ impl AudioCaptureWorker {
                         let _ = signals.send(WebRtcSignal::AudioStatus(status));
                     }
                     let pcm = system_audio_to_pcm(&chunk.data);
-                    if let Err(error) = track.push_frame(AudioFrame::new(&pcm, 48_000, 2)) {
+                    if let Err(error) = push_pcm_in_webrtc_blocks(&track, &pcm) {
                         let status = format!("系统声音传输停止：{error}");
                         let _ = append_diagnostic_log(&app, DiagnosticEvent::AudioCaptureFailed);
                         let _ = app.emit("agent-audio-status", &status);
@@ -2324,6 +2711,14 @@ async fn run_webrtc_session(
         tokio::task::spawn_blocking(move || capture_dimensions(selected_display_id))
             .await
             .map_err(|error| format!("屏幕尺寸读取任务失败：{error}"))??;
+    let input_geometry = Arc::new(Mutex::new(InputGeometry {
+        width,
+        height,
+        origin_x,
+        origin_y,
+    }));
+    let capture_display = Arc::new(AtomicI64::new(encode_display_id(selected_display_id)));
+    let geometry_for_input = Arc::clone(&input_geometry);
     let (input_sender, input_receiver) = std::sync::mpsc::channel::<ClientMessage>();
     let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
     let (signal_sender, mut signal_receiver) = mpsc::unbounded_channel::<WebRtcSignal>();
@@ -2344,13 +2739,16 @@ async fn run_webrtc_session(
         };
         let mut input_state = InputState::default();
         for command in input_receiver {
+            let Ok(geometry) = geometry_for_input.lock().map(|geometry| *geometry) else {
+                break;
+            };
             if let Err(error) = apply_input(
                 &mut enigo,
                 command,
-                width,
-                height,
-                origin_x,
-                origin_y,
+                geometry.width,
+                geometry.height,
+                geometry.origin_x,
+                geometry.origin_y,
                 &mut input_state,
             ) {
                 let _ = input_error_sender.send(error);
@@ -2440,16 +2838,38 @@ async fn run_webrtc_session(
             Some(video_settings.max_bitrate),
         )
         .map_err(|error| format!("无法配置 WebRTC 视频码率：{error}"))?;
+    // 先决定走硬件编码还是 libwebrtc 自带编码，并在协商前创建好视频轨道
+    //（自带编码器的轨道要在协商之前登记）。
+    let hardware_encoding = if state
+        .remote
+        .hardware_encoding_disabled
+        .load(Ordering::Acquire)
+    {
+        None
+    } else {
+        plan_hardware_encoding(&offer.sdp, width, height, video_settings, &state.app).await
+    };
+    let mut hardware_label = None;
+    let mut hardware_controls = None;
+    let video_track = match hardware_encoding {
+        Some(plan) => match create_hardware_video_track(&state.webrtc_factory, &plan) {
+            Ok((track, controls)) => {
+                hardware_label = Some(plan.encoder_name.clone());
+                hardware_controls = Some((controls, plan));
+                ScreenTrack::Hardware(track)
+            }
+            Err(error) => {
+                let _ = state
+                    .app
+                    .emit("agent-status", format!("硬件视频编码不可用，改用软件编码：{error}"));
+                ScreenTrack::Raw(Arc::new(create_raw_video_track(&state.webrtc_factory)?))
+            }
+        },
+        None => ScreenTrack::Raw(Arc::new(create_raw_video_track(&state.webrtc_factory)?)),
+    };
     peer_connection
         .set_remote_description(&offer)
         .map_err(|error| format!("无法读取控制端 WebRTC offer：{error}"))?;
-
-    let video_track = Arc::new(
-        state
-            .webrtc_factory
-            .create_video_track("lantern-screen")
-            .map_err(|error| format!("无法创建屏幕视频轨道：{error}"))?,
-    );
     let _ = append_diagnostic_log(&state.app, DiagnosticEvent::VideoTrackCreated);
     let system_audio_enabled = system_audio_requested
         && state
@@ -2484,13 +2904,19 @@ async fn run_webrtc_session(
         match transceiver.kind() {
             MediaKind::Video => {
                 transceiver
-                    .set_track(&video_track)
+                    .set_track(video_track.as_track())
                     .map_err(|error| format!("无法绑定屏幕视频轨道：{error}"))?;
                 transceiver
                     .set_direction(TransceiverDirection::SendOnly)
                     .map_err(|error| format!("无法启用屏幕视频发送：{error}"))?;
+                // 自行编码的是 H.264 码流，必须只协商 H.264，否则接收端会按错误的编码解析。
+                let preferences: &[VideoCodec] = if hardware_label.is_some() {
+                    &[VideoCodec::H264]
+                } else {
+                    &[VideoCodec::H264, VideoCodec::Vp8]
+                };
                 transceiver
-                    .set_codec_preferences(&[VideoCodec::H264, VideoCodec::Vp8])
+                    .set_codec_preferences(preferences)
                     .map_err(|error| format!("无法配置 WebRTC 视频编码格式：{error}"))?;
             }
             MediaKind::Audio => {
@@ -2509,6 +2935,13 @@ async fn run_webrtc_session(
     let answer = peer_connection
         .create_answer()
         .map_err(|error| format!("无法创建 WebRTC answer：{error}"))?;
+    if hardware_label.is_some() && !answer_selects_h264(&answer.sdp) {
+        state
+            .remote
+            .hardware_encoding_disabled
+            .store(true, Ordering::Release);
+        return Err("控制端没有接受 H.264 视频，已改用软件编码，请重新连接。".to_string());
+    }
     if system_audio_requested {
         let mut in_audio_section = false;
         let audio_sendonly = answer.sdp.lines().any(|line| {
@@ -3003,6 +3436,37 @@ async fn run_webrtc_session(
                                     );
                                 }
                             }
+                            Ok(ClientMessage::ListDisplays) => {
+                                send_displays(socket, &capture_display).await?;
+                            }
+                            Ok(ClientMessage::SelectDisplay { display_id }) => {
+                                let target = tokio::task::spawn_blocking(move || {
+                                    selected_monitor(Some(display_id))
+                                        .map(|monitor| (monitor.width, monitor.height, monitor.x, monitor.y))
+                                })
+                                .await
+                                .map_err(|error| format!("显示器切换任务失败：{error}"))?;
+                                match target {
+                                    Ok((width, height, origin_x, origin_y)) => {
+                                        // 先更新键鼠坐标映射，再切换采集，避免新画面下鼠标仍按旧屏幕换算。
+                                        if let Ok(mut geometry) = input_geometry.lock() {
+                                            *geometry = InputGeometry { width, height, origin_x, origin_y };
+                                        }
+                                        capture_display
+                                            .store(encode_display_id(Some(display_id)), Ordering::Release);
+                                        let _ = state.app.emit("agent-status", "控制端已切换显示器。");
+                                        send_displays(socket, &capture_display).await?;
+                                    }
+                                    Err(error) => {
+                                        send_signal(
+                                            socket,
+                                            serde_json::json!({"type": "display_error", "message": error}),
+                                        )
+                                        .await
+                                        .map_err(|error| format!("发送显示器错误失败：{error}"))?;
+                                    }
+                                }
+                            }
                             Ok(ClientMessage::QualityAdjust { level }) => {
                                 if adaptive_quality != level {
                                     let (minimum, maximum) =
@@ -3211,12 +3675,27 @@ async fn run_webrtc_session(
                         let _ = state
                             .app
                             .emit("agent-status", format!("控制端「{controller_name}」已连接。"));
-                        capture_worker.start(
-                            Arc::clone(&video_track),
-                            signal_sender.clone(),
-                            video_settings,
-                            selected_display_id,
-                        );
+                        match &video_track {
+                            ScreenTrack::Raw(track) => capture_worker.start(
+                                Arc::clone(track),
+                                signal_sender.clone(),
+                                video_settings,
+                                Arc::clone(&capture_display),
+                            ),
+                            ScreenTrack::Hardware(track) => {
+                                if let Some((controls, plan)) = hardware_controls.take() {
+                                    capture_worker.start_hardware(
+                                        Arc::clone(track),
+                                        signal_sender.clone(),
+                                        video_settings,
+                                        Arc::clone(&capture_display),
+                                        plan,
+                                        controls,
+                                    );
+                                }
+                            }
+                        }
+                        send_displays(socket, &capture_display).await?;
                         if let Some(track) = &audio_track {
                             audio_capture_worker.start(
                                 Arc::clone(track),
@@ -3273,6 +3752,19 @@ async fn run_webrtc_session(
                         }
                     }
                     Some(WebRtcSignal::State(_)) => {}
+                    Some(WebRtcSignal::HardwareEncoderFailed(error)) => {
+                        state
+                            .remote
+                            .hardware_encoding_disabled
+                            .store(true, Ordering::Release);
+                        let _ = append_diagnostic_log(
+                            &state.app,
+                            DiagnosticEvent::VideoCaptureFailed,
+                        );
+                        return Err(format!(
+                            "视频硬件编码失败：{error}。已自动改用软件编码，重新连接即可。"
+                        ));
+                    }
                     Some(WebRtcSignal::CaptureError(error)) => {
                         let _ = append_diagnostic_log(
                             &state.app,
@@ -3334,12 +3826,16 @@ async fn run_webrtc_session(
                             Some(false) => "软件编码",
                             None => "加速状态未知",
                         };
-                        let description = format!(
-                            "{} · {} · {}",
-                            codec.as_deref().unwrap_or("视频编码"),
-                            encoder.as_deref().unwrap_or("编码器检测中"),
-                            acceleration,
-                        );
+                        // 自行编码的轨道在 WebRTC 统计里只显示“外部编码器”，这里换成真实的编码器名称。
+                        let description = match &hardware_label {
+                            Some(label) => format!("H264 · {label} · 硬件加速"),
+                            None => format!(
+                                "{} · {} · {}",
+                                codec.as_deref().unwrap_or("视频编码"),
+                                encoder.as_deref().unwrap_or("编码器检测中"),
+                                acceleration,
+                            ),
+                        };
                         send_signal(
                             socket,
                             serde_json::json!({
@@ -4295,6 +4791,21 @@ fn create_received_file_in(directory: &Path, file_name: &str) -> Result<(File, P
     Err("接收目录中存在过多同名文件，无法保存".to_string())
 }
 
+/// 把被控端的显示器列表和当前采集的显示器发给控制端。
+async fn send_displays(socket: &mut WebSocket, capture_display: &AtomicI64) -> Result<(), String> {
+    let current = decode_display_id(capture_display.load(Ordering::Acquire));
+    let (displays, current) = tokio::task::spawn_blocking(move || {
+        available_displays().map(|displays| (displays, resolved_display_id(current)))
+    })
+    .await
+    .map_err(|error| format!("读取显示器列表失败：{error}"))??;
+    send_signal(
+        socket,
+        serde_json::json!({"type": "displays", "displays": displays, "current": current}),
+    )
+    .await
+    .map_err(|error| format!("发送显示器列表失败：{error}"))
+}
 async fn send_signal(
     socket: &mut WebSocket,
     message: serde_json::Value,
@@ -4524,7 +5035,10 @@ fn apply_input(
                     .map_err(|error| error.to_string())?;
             }
         }
-        ClientMessage::Hello { .. } => {}
+        ClientMessage::Hello { .. }
+        | ClientMessage::Auth { .. }
+        | ClientMessage::SelectDisplay { .. }
+        | ClientMessage::ListDisplays => {}
         ClientMessage::ClipboardText { .. }
         | ClientMessage::FileOffer { .. }
         | ClientMessage::FileTransferError { .. }
@@ -4873,6 +5387,74 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn resume_grant_is_single_use_identity_bound_and_only_valid_after_session_ends() {
+        let remote = RemoteState::default();
+        let ip = "AAAA-BBBB-CCCC-DDDD-EEEE";
+        let other = "1111-2222-3333-4444-5555";
+        let token = issue_resume_grant(&remote, ip).unwrap();
+        // 会话仍在进行时凭证不可用。
+        assert!(!consume_resume_grant(&remote, Some(&token), ip));
+        expire_resume_grant_later(&remote, &token);
+        assert!(!consume_resume_grant(&remote, None, ip));
+        assert!(!consume_resume_grant(&remote, Some("wrong"), ip));
+        assert!(!consume_resume_grant(&remote, Some(&token), other));
+        assert!(consume_resume_grant(&remote, Some(&token), ip));
+        // 使用一次即作废。
+        assert!(!consume_resume_grant(&remote, Some(&token), ip));
+    }
+    #[test]
+    fn resume_grant_expires_and_is_replaced_by_newer_grants() {
+        let remote = RemoteState::default();
+        let ip = "AAAA-BBBB-CCCC-DDDD-EEEE";
+        let old = issue_resume_grant(&remote, ip).unwrap();
+        remote.resume_grant.lock().unwrap().as_mut().unwrap().expires =
+            Some(std::time::Instant::now() - Duration::from_secs(1));
+        assert!(!consume_resume_grant(&remote, Some(&old), ip));
+        let first = issue_resume_grant(&remote, ip).unwrap();
+        let second = issue_resume_grant(&remote, ip).unwrap();
+        expire_resume_grant_later(&remote, &first);
+        expire_resume_grant_later(&remote, &second);
+        assert!(!consume_resume_grant(&remote, Some(&first), ip));
+        assert!(consume_resume_grant(&remote, Some(&second), ip));
+    }
+    #[test]
+    fn sdp_helpers_detect_h264_in_offer_and_answer() {
+        let offer = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n\
+            m=video 9 UDP/TLS/RTP/SAVPF 96 102\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:102 H264/90000\r\n";
+        assert!(offer_supports_h264(offer));
+        assert!(!offer_supports_h264("m=video 9 X 96\r\na=rtpmap:96 VP8/90000\r\n"));
+        // 音频段里的 H264 字样不算。
+        assert!(!offer_supports_h264("m=audio 9 X 1\r\na=rtpmap:1 H264/90000\r\n"));
+        let h264_answer = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n";
+        assert!(answer_selects_h264(h264_answer));
+        let vp8_answer = "m=video 9 UDP/TLS/RTP/SAVPF 96 102\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:102 H264/90000\r\n";
+        assert!(!answer_selects_h264(vp8_answer));
+        assert!(!answer_selects_h264("m=audio 9 X 111\r\n"));
+    }
+    #[test]
+    fn display_selection_messages_decode_and_ids_round_trip() {
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(r#"{"type":"select_display","display_id":42}"#),
+            Ok(ClientMessage::SelectDisplay { display_id: 42 })
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(r#"{"type":"list_displays"}"#),
+            Ok(ClientMessage::ListDisplays)
+        ));
+        assert_eq!(decode_display_id(encode_display_id(None)), None);
+        assert_eq!(decode_display_id(encode_display_id(Some(u32::MAX))), Some(u32::MAX));
+        assert_eq!(decode_display_id(encode_display_id(Some(0))), Some(0));
+    }
+    #[test]
+    fn hello_accepts_optional_resume_token() {
+        assert!(matches!(
+            serde_json::from_str::<ClientMessage>(
+                r#"{"type":"hello","device_name":"Lantern","resume_token":"abc"}"#
+            ),
+            Ok(ClientMessage::Hello { resume_token: Some(token), .. }) if token == "abc"
+        ));
+    }
     #[test]
     fn clipboard_and_file_messages_decode_with_expected_fields() {
         let hash = format!("{:x}", Sha256::digest(b"hello world"));

@@ -584,3 +584,22 @@ h1 { margin-bottom: 8px; color: #edf0f4; font: 700 29px/1.2 "Manrope", sans-seri
   .settings-close-button { display: none; }
   .settings-page-content { padding: 22px 18px; }
 }
+
+.device-fingerprint {
+  display: block;
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  opacity: 0.65;
+}
+
+.remote-display-select {
+  max-width: 220px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 6px;
+  background: rgba(20, 24, 33, 0.75);
+  color: inherit;
+  font-size: 12px;
+}

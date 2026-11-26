@@ -15,6 +15,8 @@ type ConnectionRequest = {
   requestId: string;
   peerAddress: string;
   controllerName: string;
+  /** 控制端设备公钥指纹，批准时与对方屏幕上显示的指纹核对。 */
+  fingerprint: string;
 };
 
 type VideoQuality = "quality" | "balanced" | "smooth";
@@ -33,8 +35,18 @@ type AvailableDisplay = {
 };
 
 type DiscoveredDevice = { name: string; address: string };
+type RemoteDisplayList = { displays: AvailableDisplay[]; current: number | null };
 
-type TrustedDevice = { ipAddress: string };
+type TrustedDevice = {
+  publicKey: string;
+  fingerprint: string;
+  name: string;
+  trustedAt: number;
+  lastSeen: number | null;
+  lastIp: string | null;
+};
+type LocalIdentity = { publicKey: string; fingerprint: string };
+type IdentityMismatch = { deviceId: string; expected: string; actual: string };
 type DeviceLayout = "grid" | "tile" | "list";
 type FileOffer = {
   transferId: string;
@@ -88,6 +100,9 @@ type DiagnosticEvent =
   | "connection_established"
   | "connection_failed"
   | "connection_interrupted"
+  | "connection_reconnect_scheduled"
+  | "connection_reconnected"
+  | "connection_reconnect_failed"
   | "connection_closed"
   | "agent_started"
   | "agent_stopped"
@@ -128,6 +143,13 @@ const QUALITY_STORAGE_KEY = "lantern.video-quality";
 const LAYOUT_STORAGE_KEY = "lantern.device-layout";
 const CLIPBOARD_STORAGE_KEY = "lantern.clipboard-enabled";
 const SYSTEM_AUDIO_PLAY_STORAGE_KEY = "lantern.play-remote-system-audio";
+const AUTO_RECONNECT_STORAGE_KEY = "lantern.auto-reconnect";
+const HARDWARE_ENCODING_STORAGE_KEY = "lantern.hardware-encoding";
+// 每台被控设备首次连接时记录的设备指纹（按设备条目 ID）；之后指纹变化即视为换了一台设备。
+const AGENT_FINGERPRINTS_STORAGE_KEY = "lantern.agent-fingerprints";
+// 连接意外中断后的自动重连间隔（毫秒），数组长度即最多重试次数。
+const RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 20_000];
+const RECONNECT_ATTEMPT_TIMEOUT_MS = 45_000;
 const SYSTEM_AUDIO_SHARE_STORAGE_KEY = "lantern.share-system-audio";
 const CAPTURE_DISPLAY_STORAGE_KEY = "lantern.capture-display";
 const DEFAULT_PORT = "4200";
@@ -167,11 +189,11 @@ const FEATURE_LIST: { title: string; detail: string }[] = [
   { title: "局域网发现与添加", detail: "自动发现运行被控端的电脑，或手动输入局域网地址。" },
   { title: "远程查看与键鼠控制", detail: "被控端本机批准后才开始共享画面并接受键盘、鼠标操作。" },
   { title: "独立控制窗口与全屏", detail: "在单独窗口中操作远程电脑，支持原生全屏。" },
-  { title: "多显示器选择", detail: "在应用设置中选择被控端要共享的显示器。" },
+  { title: "多显示器切换", detail: "连接中可在远程工具栏直接切换被控端的显示器；也可在应用设置中选择默认显示器。" },
   // { title: "系统声音", detail: "可选将被控端的系统声音同步到控制端播放。" },
   { title: "剪贴板同步", detail: "两端均开启后自动同步文本，每次连接首次需确认。" },
   { title: "大文件传输", detail: "双向发送最大 100 GiB 文件，支持暂停、断点续传与 SHA-256 分段校验。" },
-  { title: "信任设备", detail: "勾选信任后，该控制端后续连接自动批准，可在设置中移除。" },
+  { title: "信任设备", detail: "按设备密钥识别：勾选信任后该设备自动获批，换 IP 不受影响，可随时在设置中撤销。" },
   { title: "诊断日志", detail: "仅记录固定事件和数值，便于排查连接与传输问题。" },
 ];
 
@@ -254,6 +276,31 @@ function readClipboardEnabled() {
   return localStorage.getItem(CLIPBOARD_STORAGE_KEY) === "true";
 }
 
+function readAgentFingerprints(): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(AGENT_FINGERPRINTS_STORAGE_KEY) ?? "{}");
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    return Object.fromEntries(
+      Object.entries(parsed).filter(([, value]) => typeof value === "string"),
+    ) as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+function writeAgentFingerprints(value: Record<string, string>) {
+  localStorage.setItem(AGENT_FINGERPRINTS_STORAGE_KEY, JSON.stringify(value));
+}
+function formatUnixTime(seconds: number | null) {
+  return seconds ? new Date(seconds * 1000).toLocaleString() : "—";
+}
+function readHardwareEncodingPreference() {
+  // 默认开启；只有明确保存为 false 才关闭。
+  return localStorage.getItem(HARDWARE_ENCODING_STORAGE_KEY) !== "false";
+}
+function readAutoReconnectPreference() {
+  // 默认开启；只有明确保存为 false 才关闭。
+  return localStorage.getItem(AUTO_RECONNECT_STORAGE_KEY) !== "false";
+}
 function readSystemAudioPreference(key: string) {
   return localStorage.getItem(key) === "true";
 }
@@ -438,6 +485,26 @@ function App() {
       return false;
     }
   });
+  const [autoReconnect, setAutoReconnect] = useState(() => {
+    try {
+      return readAutoReconnectPreference();
+    } catch {
+      return true;
+    }
+  });
+  const [agentFingerprints, setAgentFingerprints] = useState<Record<string, string>>(readAgentFingerprints);
+  const [localIdentity, setLocalIdentity] = useState<LocalIdentity | null>(null);
+  const [remoteDisplays, setRemoteDisplays] = useState<RemoteDisplayList>({ displays: [], current: null });
+  const [identityMismatch, setIdentityMismatch] = useState<IdentityMismatch | null>(null);
+  const handshakeNonceRef = useRef("");
+  const [hardwareEncoding, setHardwareEncoding] = useState(() => {
+    try {
+      return readHardwareEncodingPreference();
+    } catch {
+      return true;
+    }
+  });
+  const [reconnectInfo, setReconnectInfo] = useState<{ attempt: number; max: number; waiting: boolean } | null>(null);
   const [audioStatus, setAudioStatus] = useState("");
   const [audioTransportStatus, setAudioTransportStatus] = useState("");
   const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState(false);
@@ -491,6 +558,15 @@ function App() {
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const connectionTimeoutRef = useRef<number | null>(null);
   const connectionRecoveryTimerRef = useRef<number | null>(null);
+  // 自动重连：只在本次连接曾经成功建立后才会触发；用户主动断开会清除全部状态。
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const sessionEstablishedRef = useRef(false);
+  const fatalConnectionErrorRef = useRef(false);
+  const resumeTokenRef = useRef<string | null>(null);
+  const autoReconnectRef = useRef(autoReconnect);
+  autoReconnectRef.current = autoReconnect;
+  const connectToDeviceRef = useRef<(device: Device, isReconnect?: boolean) => void>(() => undefined);
   const controlChannelRef = useRef<RTCDataChannel | null>(null);
   const pressedRemoteMouseButtonsRef = useRef<Set<string>>(new Set());
   const pendingFileSendsRef = useRef<Map<string, OutgoingFileSession>>(new Map());
@@ -868,11 +944,21 @@ function App() {
       localStorage.setItem(CLIPBOARD_STORAGE_KEY, String(clipboardEnabled));
       localStorage.setItem(SYSTEM_AUDIO_PLAY_STORAGE_KEY, String(playRemoteSystemAudio));
       localStorage.setItem(SYSTEM_AUDIO_SHARE_STORAGE_KEY, String(shareSystemAudio));
+      localStorage.setItem(AUTO_RECONNECT_STORAGE_KEY, String(autoReconnect));
+      localStorage.setItem(HARDWARE_ENCODING_STORAGE_KEY, String(hardwareEncoding));
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause);
       setStorageError(`无法保存应用偏好：${detail}`);
     }
-  }, [deviceLayout, clipboardEnabled, playRemoteSystemAudio, shareSystemAudio]);
+  }, [deviceLayout, clipboardEnabled, playRemoteSystemAudio, shareSystemAudio, autoReconnect, hardwareEncoding]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    void invoke("set_hardware_encoding_enabled", { enabled: hardwareEncoding })
+      .catch((cause: unknown) => {
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        setStorageError(`无法应用硬件编码设置：${detail}`);
+      });
+  }, [hardwareEncoding]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -1471,6 +1557,14 @@ function App() {
 
   function removeDevice(id: string) {
     setDevices((current) => current.filter((device) => device.id !== id));
+    try {
+      const pins = readAgentFingerprints();
+      delete pins[id];
+      writeAgentFingerprints(pins);
+      setAgentFingerprints(pins);
+    } catch {
+      // 指纹记录清理失败不影响删除设备。
+    }
     if (connectionDeviceId === id) {
       disconnectFromDevice();
     }
@@ -1515,6 +1609,11 @@ function App() {
 
   async function loadLocalDeviceInfo() {
     if (!isTauri()) return;
+    try {
+      setLocalIdentity(await invoke<LocalIdentity>("get_local_identity"));
+    } catch {
+      // 设备指纹读取失败不影响其他功能；连接时会再次报告具体错误。
+    }
     try {
       setLocalDeviceInfo(await invoke<LocalDeviceInfo>("get_local_device_info"));
     } catch {
@@ -1699,10 +1798,10 @@ function App() {
     }
   }
 
-  async function removeTrustedDevice(ipAddress: string) {
+  async function removeTrustedDevice(fingerprint: string) {
     try {
-      await invoke("remove_trusted_device", { ipAddress });
-      setTrustedDevices((current) => current.filter((device) => device.ipAddress !== ipAddress));
+      await invoke("remove_trusted_device", { fingerprint });
+      setTrustedDevices((current) => current.filter((device) => device.fingerprint !== fingerprint));
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause);
       setTrustedDevicesError(`无法移除信任设备：${detail}`);
@@ -1761,13 +1860,36 @@ function App() {
     }
   }
 
-  function connectToDevice(device: Device) {
+  function selectRemoteDisplay(displayId: number) {
+    const socket = connectionRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: "select_display", display_id: displayId }));
+  }
+  function trustChangedAgentIdentity(device: Device) {
+    const next = { ...readAgentFingerprints() };
+    delete next[device.id];
+    try {
+      writeAgentFingerprints(next);
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      setStorageError(`无法保存设备指纹：${detail}`);
+    }
+    setAgentFingerprints(next);
+    setIdentityMismatch(null);
+    connectToDevice(device);
+  }
+  function connectToDevice(device: Device, isReconnect = false) {
     if (!isTauri()) {
       setConnectionStatus("error");
       setConnectionError("请在 Lantern 桌面应用中使用远程控制；浏览器预览不支持桌面端输入转发。");
       return;
     }
-    disconnectFromDevice(false);
+    // 自动重连时上一条连接已由 onclose 清理完毕，不能走 disconnectFromDevice，
+    // 否则会把重连计数和凭证一并清掉。
+    if (!isReconnect) disconnectFromDevice(false);
+    fatalConnectionErrorRef.current = false;
+    setIdentityMismatch(null);
+    if (isReconnect) setReconnectInfo((info) => info && { ...info, waiting: false });
     recordDiagnosticEvent("connection_started");
     connectionTimeoutRef.current = window.setTimeout(() => {
       if (connectionRef.current &&
@@ -1778,7 +1900,7 @@ function App() {
         setConnectionError("连接建立超时。请检查被控端审批状态以及局域网 UDP 防火墙设置，然后重试。");
         connectionRef.current.close();
       }
-    }, 90_000);
+    }, isReconnect ? RECONNECT_ATTEMPT_TIMEOUT_MS : 90_000);
     setActiveId(device.id);
     setConnectionDeviceId(device.id);
     setConnectionStatus("connecting");
@@ -1801,15 +1923,36 @@ function App() {
       connectionRef.current = socket;
       const controllerName = readControllerName();
       socket.onopen = async () => {
-        setConnectionStatus("waitingApproval");
-        const deviceName = await controllerName;
+        // 自动重连凭证有效时被控端不会再弹批准框，所以重连阶段保持“连接中”。
+        setConnectionStatus(isReconnect ? "connecting" : "waitingApproval");
+        let deviceName: string;
+        let handshake: { publicKey: string; nonce: string };
+        try {
+          [deviceName, handshake] = await Promise.all([
+            controllerName,
+            invoke<{ publicKey: string; nonce: string }>("identity_begin_handshake"),
+          ]);
+        } catch (cause) {
+          if (connectionRef.current !== socket) return;
+          const detail = cause instanceof Error ? cause.message : String(cause);
+          fatalConnectionErrorRef.current = true;
+          recordDiagnosticEvent("connection_failed");
+          setConnectionStatus("error");
+          setConnectionError(`无法读取本机设备密钥：${detail}`);
+          socket.close();
+          return;
+        }
         if (socket.readyState !== WebSocket.OPEN) return;
+        handshakeNonceRef.current = handshake.nonce;
         socket.send(JSON.stringify({
           type: "hello",
+          public_key: handshake.publicKey,
+          nonce: handshake.nonce,
           device_name: deviceName,
           quality: videoQuality,
           clipboard_enabled: clipboardEnabled,
           system_audio_enabled: playRemoteSystemAudio,
+          resume_token: isReconnect ? resumeTokenRef.current ?? undefined : undefined,
         }));
       };
       socket.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
@@ -1875,6 +2018,12 @@ function App() {
           sha256?: string;
           segment_hashes?: unknown;
           resume_offset?: number;
+          resume_token?: string | null;
+          agent_public_key?: string;
+          agent_nonce?: string;
+          agent_signature?: string;
+          displays?: AvailableDisplay[];
+          current?: number | null;
         };
         try {
           message = JSON.parse(event.data) as typeof message;
@@ -1887,9 +2036,68 @@ function App() {
         }
 
         if (message.type === "approved") {
+          resumeTokenRef.current = typeof message.resume_token === "string" ? message.resume_token : null;
           recordDiagnosticEvent("connection_approved");
           setConnectionStatus("connecting");
           void startWebRtcConnection(socket, playRemoteSystemAudio);
+        } else if (
+          message.type === "challenge" &&
+          message.agent_public_key && message.agent_nonce && message.agent_signature
+        ) {
+          const { agent_public_key, agent_nonce, agent_signature } = message;
+          void (async () => {
+            try {
+              const response = await invoke<{ signature: string; agentFingerprint: string }>(
+                "identity_respond_to_challenge",
+                {
+                  nonce: handshakeNonceRef.current,
+                  agentPublicKey: agent_public_key,
+                  agentNonce: agent_nonce,
+                  agentSignature: agent_signature,
+                },
+              );
+              if (connectionRef.current !== socket) return;
+              const pinned = readAgentFingerprints()[device.id];
+              if (pinned && pinned !== response.agentFingerprint) {
+                fatalConnectionErrorRef.current = true;
+                recordDiagnosticEvent("connection_failed");
+                setIdentityMismatch({
+                  deviceId: device.id,
+                  expected: pinned,
+                  actual: response.agentFingerprint,
+                });
+                setConnectionStatus("error");
+                setConnectionError(
+                  `被控端的设备指纹（${response.agentFingerprint}）与之前记录的（${pinned}）不一致，` +
+                  "该地址可能已被另一台设备占用。请先确认对方设备，再选择“重新信任”。",
+                );
+                socket.close();
+                return;
+              }
+              if (!pinned) {
+                const next = { ...readAgentFingerprints(), [device.id]: response.agentFingerprint };
+                writeAgentFingerprints(next);
+                setAgentFingerprints(next);
+                setTransferStatus(
+                  `已记录被控端设备指纹 ${response.agentFingerprint}，后续连接会校验；可在对方「本机信息」中核对。`,
+                );
+              }
+              socket.send(JSON.stringify({ type: "auth", signature: response.signature }));
+            } catch (cause) {
+              if (connectionRef.current !== socket) return;
+              const detail = cause instanceof Error ? cause.message : String(cause);
+              fatalConnectionErrorRef.current = true;
+              recordDiagnosticEvent("connection_failed");
+              setConnectionStatus("error");
+              setConnectionError(`设备身份验证失败：${detail}`);
+              socket.close();
+            }
+          })();
+        } else if (message.type === "displays" && Array.isArray(message.displays)) {
+          setRemoteDisplays({ displays: message.displays, current: message.current ?? null });
+        } else if (message.type === "display_error") {
+          setTransferStatus(message.message ?? "切换显示器失败。");
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "list_displays" }));
         } else if (message.type === "audio_status" && typeof message.status === "string") {
           setAudioStatus(message.status);
         } else if (message.type === "answer" && message.sdp) {
@@ -2051,10 +2259,23 @@ function App() {
           setTransferStatus(message.message);
         } else if (message.type === "error") {
           recordDiagnosticEvent("connection_failed");
+          // 被拒绝、握手无效或被控端内部故障不会因重试而好转；只有“已有控制端连接”
+          //（对端还没释放上一条会话）和 WebRTC 链路中断值得继续重试。
+          const text = message.message ?? "";
+          if (
+            text !== "已有控制端连接" &&
+            !text.startsWith("WebRTC") &&
+            // 硬件编码失败后被控端已自动改用软件编码，重试即可恢复。
+            !text.startsWith("视频硬件编码失败") &&
+            !text.startsWith("控制端没有接受 H.264")
+          ) {
+            fatalConnectionErrorRef.current = true;
+          }
           setConnectionStatus("error");
           setConnectionError(message.message ?? "远程端返回错误。");
           socket.close();
         } else if (message.type === "closed") {
+          fatalConnectionErrorRef.current = true;
           setConnectionStatus("idle");
           socket.close();
         }
@@ -2109,7 +2330,29 @@ function App() {
         updateActiveFileTransfer(null);
         if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
         setScreenSize({ width: 0, height: 0 });
-        setConnectionStatus((status) => status === "error" ? status : "idle");
+        setRemoteDisplays({ displays: [], current: null });
+        if (shouldAutoReconnect()) {
+          scheduleReconnect(device);
+          return;
+        }
+        if (
+          sessionEstablishedRef.current &&
+          reconnectAttemptRef.current > 0 &&
+          !fatalConnectionErrorRef.current
+        ) {
+          // 已经尝试过自动重连但全部失败。
+          recordDiagnosticEvent("connection_reconnect_failed", reconnectAttemptRef.current);
+          setConnectionStatus("error");
+          setConnectionError(
+            `自动重连失败（已尝试 ${reconnectAttemptRef.current} 次）。请检查网络和被控端状态后手动重试。`,
+          );
+        } else {
+          setConnectionStatus((status) => status === "error" ? status : "idle");
+        }
+        sessionEstablishedRef.current = false;
+        reconnectAttemptRef.current = 0;
+        resumeTokenRef.current = null;
+        setReconnectInfo(null);
         setConnectionDeviceId((id) => id === device.id ? null : id);
       };
     } catch (cause) {
@@ -2128,6 +2371,27 @@ function App() {
     }
   }
 
+  connectToDeviceRef.current = connectToDevice;
+  function shouldAutoReconnect() {
+    return autoReconnectRef.current &&
+      sessionEstablishedRef.current &&
+      !fatalConnectionErrorRef.current &&
+      reconnectAttemptRef.current < RECONNECT_DELAYS_MS.length;
+  }
+  function scheduleReconnect(device: Device) {
+    const attempt = reconnectAttemptRef.current + 1;
+    reconnectAttemptRef.current = attempt;
+    const delay = RECONNECT_DELAYS_MS[attempt - 1];
+    recordDiagnosticEvent("connection_reconnect_scheduled", attempt);
+    setConnectionStatus("connecting");
+    setConnectionError("");
+    setReconnectInfo({ attempt, max: RECONNECT_DELAYS_MS.length, waiting: true });
+    if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      connectToDeviceRef.current(device, true);
+    }, delay);
+  }
   async function startWebRtcConnection(socket: WebSocket, receiveSystemAudio: boolean) {
     const peer = new RTCPeerConnection({ iceServers: [] });
     peerConnectionRef.current = peer;
@@ -2153,6 +2417,13 @@ function App() {
           connectionRecoveryTimerRef.current = null;
         }
         setConnectionStatus("connected");
+        if (reconnectAttemptRef.current > 0) {
+          recordDiagnosticEvent("connection_reconnected", reconnectAttemptRef.current);
+          setTransferStatus("连接已自动恢复。");
+        }
+        sessionEstablishedRef.current = true;
+        reconnectAttemptRef.current = 0;
+        setReconnectInfo(null);
         recordDiagnosticEvent("connection_established");
         window.setTimeout(() => viewerRef.current?.focus({ preventScroll: true }), 0);
       }
@@ -2309,6 +2580,16 @@ function App() {
   }
 
   function disconnectFromDevice(closeStandaloneWindow = true) {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    reconnectAttemptRef.current = 0;
+    sessionEstablishedRef.current = false;
+    fatalConnectionErrorRef.current = false;
+    resumeTokenRef.current = null;
+    setReconnectInfo(null);
+    setRemoteDisplays({ displays: [], current: null });
     if (connectionTimeoutRef.current !== null) {
       window.clearTimeout(connectionTimeoutRef.current);
       connectionTimeoutRef.current = null;
@@ -2971,6 +3252,12 @@ function App() {
               </button>
             </div>
             {copyAddressStatus && <span className="popover-copy-status">{copyAddressStatus}</span>}
+            {localIdentity && (
+              <>
+                <span className="popover-label">设备指纹</span>
+                <code>{localIdentity.fingerprint}</code>
+              </>
+            )}
           </>
         ) : (
           <p>请在 Lantern 桌面应用中查看本机网络信息。</p>
@@ -3136,7 +3423,7 @@ function App() {
               <div className="remote-window-actions">
                 <span className="remote-window-status">
                   <span className={connectionStatus === "connected" ? "lan-status-dot" : "offline-dot"} />
-                  {connectionStatus === "connected" ? "已连接" : connectionStatus === "waitingApproval" ? "等待被控端批准" : connectionStatus === "error" ? "连接失败" : connectionStatus === "idle" ? "未连接" : "正在连接"}
+                  {connectionStatus === "connected" ? "已连接" : connectionStatus === "waitingApproval" ? "等待被控端批准" : connectionStatus === "error" ? "连接失败" : connectionStatus === "idle" ? "未连接" : reconnectInfo ? `正在重连 ${reconnectInfo.attempt}/${reconnectInfo.max}` : "正在连接"}
                 </span>
                 <button
                   className="secondary-button"
@@ -3242,10 +3529,26 @@ function App() {
                 </button>
               </div>
             )}
+            {connectionStatus === "connecting" && reconnectInfo && (
+              <div className="connection-error" role="status">
+                <span>
+                  连接已中断，{reconnectInfo.waiting ? "即将" : "正在"}自动重连（第 {reconnectInfo.attempt}/{reconnectInfo.max} 次）…
+                </span>
+                <button className="text-button" onClick={() => disconnectFromDevice()} type="button">取消重连</button>
+              </div>
+            )}
             {connectionStatus === "error" && connectionError && (
               <div className="connection-error" role="alert">
                 <span>{connectionError}</span>
-                {activeDevice && (
+                {activeDevice && identityMismatch?.deviceId === activeDevice.id ? (
+                  <button
+                    className="text-button"
+                    onClick={() => trustChangedAgentIdentity(activeDevice)}
+                    type="button"
+                  >
+                    重新信任此设备
+                  </button>
+                ) : activeDevice && (
                   <button
                     className="text-button"
                     onClick={() => connectToDevice(activeDevice)}
@@ -3364,6 +3667,10 @@ function App() {
                           width: event.currentTarget.videoWidth,
                           height: event.currentTarget.videoHeight,
                         })}
+                        onResize={(event) => setScreenSize({
+                          width: event.currentTarget.videoWidth,
+                          height: event.currentTarget.videoHeight,
+                        })}
                       />
                       <audio
                         autoPlay
@@ -3406,6 +3713,25 @@ function App() {
                         onPointerMove={(event) => event.stopPropagation()}
                         onPointerUp={(event) => event.stopPropagation()}
                       >
+                        {remoteDisplays.displays.length > 1 && (
+                          <select
+                            aria-label="切换被控端显示器"
+                            className="remote-display-select"
+                            title="切换被控端显示器"
+                            value={remoteDisplays.current ?? ""}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onChange={(event) => {
+                              selectRemoteDisplay(Number(event.currentTarget.value));
+                              restoreRemoteFocus();
+                            }}
+                          >
+                            {remoteDisplays.displays.map((display) => (
+                              <option key={display.id} value={display.id}>
+                                {display.name} · {display.width}×{display.height}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         <button
                           className="icon-button remote-toolbar-button"
                           type="button"
@@ -3465,7 +3791,7 @@ function App() {
                       <span className="preview-badge">
                         <span className={connectionDeviceId === device.id && connectionStatus === "waitingApproval" ? "lan-status-dot" : "offline-dot"} />
                         {connectionDeviceId === device.id && connectionStatus === "connecting"
-                          ? "连接中"
+                          ? reconnectInfo ? `重连中 ${reconnectInfo.attempt}/${reconnectInfo.max}` : "连接中"
                           : connectionDeviceId === device.id && connectionStatus === "waitingApproval"
                             ? "等待被控端批准"
                             : "未连接"}
@@ -3507,6 +3833,11 @@ function App() {
                     <span className="device-card-copy">
                       <strong>{device.name}</strong>
                       <span>{device.address}</span>
+                      {agentFingerprints[device.id] && (
+                        <small className="device-fingerprint" title="首次连接时记录的设备指纹；之后指纹变化会拒绝连接">
+                          指纹 {agentFingerprints[device.id]}
+                        </small>
+                      )}
                     </span>
                     {standaloneStatus && !standaloneDeviceId ? (
                       <button
@@ -3816,6 +4147,32 @@ function App() {
                       </span>
                     </label>
                   </fieldset>
+                  <label className="clipboard-setting settings-clipboard-setting">
+                    <input
+                      checked={hardwareEncoding}
+                      onChange={(event) => setHardwareEncoding(event.currentTarget.checked)}
+                      type="checkbox"
+                    />
+                    <span>
+                      <strong>优先使用硬件视频编码（本机作为被控端时）</strong>
+                      <small>
+                        macOS 始终使用 VideoToolbox。Windows 使用显卡的 H.264 编码器（NVIDIA / AMD / Intel），
+                        降低 CPU 占用；探测失败或运行中出错会自动回退到软件编码。Linux 暂为软件编码。
+                        连接成功后在画面左下角可看到实际使用的编码器。
+                      </small>
+                    </span>
+                  </label>
+                  <label className="clipboard-setting settings-clipboard-setting">
+                    <input
+                      checked={autoReconnect}
+                      onChange={(event) => setAutoReconnect(event.currentTarget.checked)}
+                      type="checkbox"
+                    />
+                    <span>
+                      <strong>连接意外中断后自动重连</strong>
+                      <small>仅在连接成功建立后中断时触发，最多重试 6 次（约 50 秒）。被控端拒绝或主动停止服务、以及你手动断开时不会重连。</small>
+                    </span>
+                  </label>
                   <section className="settings-guidance" aria-labelledby="permission-guidance-title">
                     <h4 id="permission-guidance-title">系统权限提示</h4>
                     <p><strong>macOS：</strong>需要为 Lantern 开启“屏幕录制”和“辅助功能”权限；修改权限后可能需要重启应用。</p>
@@ -3930,7 +4287,7 @@ function App() {
               {settingsSection === "trusted" && (
                 <div className="settings-page-content">
                   <h3>信任设备</h3>
-                  <p>信任后，同一 IP 的连接请求将自动获批。仅信任你控制的设备。</p>
+                  <p>信任后，持有同一设备密钥的控制端将自动获批；更换 IP 不影响，别的设备占用该 IP 也不会被放行。移除后该设备下次连接需要重新批准。</p>
                   <section className="trusted-devices-section">
                     {trustedDevicesError && <p className="form-error" role="alert">{trustedDevicesError}</p>}
                     {trustedDevices.length === 0 ? (
@@ -3938,12 +4295,21 @@ function App() {
                     ) : (
                       <ul className="trusted-device-list">
                         {trustedDevices.map((device) => (
-                          <li key={device.ipAddress}>
-                            <code>{device.ipAddress}</code>
+                          <li key={device.fingerprint}>
+                            <span>
+                              <strong>{device.name}</strong>
+                              <br />
+                              <code>{device.fingerprint}</code>
+                              <br />
+                              <small>
+                                信任于 {formatUnixTime(device.trustedAt)}；最近连接 {formatUnixTime(device.lastSeen)}
+                                {device.lastIp ? `（${device.lastIp}）` : ""}
+                              </small>
+                            </span>
                             <button
                               className="text-button"
                               type="button"
-                              onClick={() => void removeTrustedDevice(device.ipAddress)}
+                              onClick={() => void removeTrustedDevice(device.fingerprint)}
                             >
                               移除
                             </button>
@@ -3996,13 +4362,18 @@ function App() {
               {pendingRequest.controllerName}（{pendingRequest.peerAddress}）请求查看屏幕并控制键盘和鼠标。
               仅在你批准后才会开始屏幕传输和输入控制。
             </p>
+            <p className="settings-note">
+              对方设备指纹：<code>{pendingRequest.fingerprint}</code>
+              <br />
+              请与对方电脑「本机信息」里显示的指纹核对，一致再批准。
+            </p>
             <label className="trust-device-choice">
               <input
                 checked={trustCurrentDevice}
                 onChange={(event) => setTrustCurrentDevice(event.currentTarget.checked)}
                 type="checkbox"
               />
-              <span>信任此控制端 IP，以后自动批准来自该 IP 的连接</span>
+              <span>信任此设备，以后自动批准来自该设备的连接（按设备密钥识别，与 IP 无关）</span>
             </label>
             <div className="dialog-actions">
               <button className="secondary-button" onClick={() => void answerConnection(false)} type="button">

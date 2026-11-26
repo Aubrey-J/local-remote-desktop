@@ -1,4 +1,9 @@
+mod hw_encoder;
+mod identity;
 mod remote;
+mod video_convert;
+#[cfg(target_os = "windows")]
+mod win_encoder;
 
 use std::{
     fs,
@@ -121,8 +126,11 @@ pub fn run() {
             remote::answer_connection_request,
             remote::get_local_device_info,
             remote::is_local_device_address,
-            remote::get_trusted_devices,
-            remote::remove_trusted_device,
+            identity::get_trusted_devices,
+            identity::remove_trusted_device,
+            identity::get_local_identity,
+            identity::identity_begin_handshake,
+            identity::identity_respond_to_challenge,
             remote::answer_file_transfer,
             remote::send_agent_clipboard,
             remote::get_system_clipboard_text,
@@ -145,6 +153,7 @@ pub fn run() {
             remote::log_diagnostic_event,
             remote::get_diagnostic_log,
             remote::set_system_audio_sync_enabled,
+            remote::set_hardware_encoding_enabled,
             get_close_to_tray,
             set_close_to_tray
         ])

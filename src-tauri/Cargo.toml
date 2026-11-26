@@ -35,10 +35,15 @@ xcap = "0.9"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 reactor-webrtc = "=0.23.0"
+ed25519-dalek = "2"
+getrandom = "0.3"
+hex = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # 仅用于生成与原 screenshots 库一致的显示器 ID。
 fxhash = "0.2"
+# 硬件 H.264 编码使用 Media Foundation。
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
